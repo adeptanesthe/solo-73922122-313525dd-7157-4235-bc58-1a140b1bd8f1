@@ -1,50 +1,38 @@
-"""CPFP 离线报价核心逻辑。
+"""Merkle 入块凭证的逐份核验、分批合并与审计验件核心逻辑。
 
-定价条件
---------
-设 U = {付款交易 P} ∪ Ancestors(P)，S ⊆ Ancestors(P) 为“已经按依赖确认”
-的祖先集合（必须满足依赖闭包）。该时刻仍未确认的交易为 U \\ S。
+合并件（bundle）语义
+====================
+合并件为每笔被覆盖的付款保留 ``position`` 与一组**外部旁支**：
+只在某层兄弟子树未被本合并件完全覆盖时，才携带该层兄弟哈希；
+兄弟子树已被完全覆盖时，该层由其它条目重算，旁支省略。
+奇数层末项与自身配对，该层不存在兄弟，也不占旁支条目。
 
-对子交易组合 k（虚拟大小 v_k）与整数手续费 f：
-
-    rate_k(S) = (f + Σ_{i∈U\\S} fee_i) / (v_k + Σ_{i∈U\\S} vsize_i)
-
-要求对所有依赖合法的 S 都有 rate_k(S) >= target。
-
-记 F_U / V_U 为 U 的费 / 虚拟大小合计，g(S) = target·V_S − F_S，则
-
-    f >= target·(v_k + V_U) − F_U − g(S)   对所有 S
-
-所以最小整数手续费为
-
-    required_fee_k = max(0, ceil(target·(v_k+V_U) − F_U − min_S g(S)))。
-
-交易总数 ≤ 16，付款祖先至多 15 个，直接枚举至多 2^15 个集合即可保证
-“无论哪些祖先先确认”都被检查；DAG 集合天然令共用祖先只计一次。
-
-所有费率 / 向上取整均使用 fractions.Fraction 精确运算，不用浮点做判定。
+因此合并件是自洽且最小的：审计员仅凭可信根、交易总数、txid 清单与合并件本身
+即可重算根；分批合并与一次合并只取决于“覆盖位置的并集 + 各自路径”，结果一致。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from decimal import Decimal
-from fractions import Fraction
-
+from .merkle import (
+    level_width,
+    merkle_depth,
+    parent_hash,
+)
 from .models import (
-    ChildInput,
-    ConfirmedAncestor,
-    OptionQuote,
-    QuoteRequest,
-    QuoteResponse,
-    SelectedQuote,
-    TightestState,
-    UnconfirmedTxIn,
+    BundleEntryIn,
+    BundleEntryOut,
+    MergeRequest,
+    MergeResponse,
+    MerkleBundleIn,
+    MerkleBundleOut,
+    MerkleProofIn,
+    VerifyRequest,
+    VerifyResponse,
 )
 
 
-class QuoteInputError(Exception):
-    """语义层面的非法输入（schema 校验通过但图 / 引用不合法）。"""
+class ProofInputError(Exception):
+    """语义层面的非法输入或核验失败（整批拒绝，HTTP 422）。"""
 
     def __init__(self, code: str, message_zh: str, details: dict | None = None):
         super().__init__(message_zh)
@@ -53,631 +41,467 @@ class QuoteInputError(Exception):
         self.details = details or {}
 
     def to_detail(self) -> dict:
-        return {"code": self.code, "message_zh": self.message_zh, **self.details}
+        return {
+            "code": self.code,
+            "message_zh": self.message_zh,
+            "details": self.details,
+        }
 
 
 # --------------------------------------------------------------------------- #
-# 图结构
+# 内部工具
 # --------------------------------------------------------------------------- #
 
 
-@dataclass
-class Graph:
-    txs: dict[str, UnconfirmedTxIn]
-    payment_id: str
-    ancestors: list[UnconfirmedTxIn]  # 按请求顺序、仅付款祖先（不含付款本身）
-    ancestor_index: dict[str, int]
-    relevant_ids: list[str]  # payment 在前，随后 ancestors
-    ignored_txids: list[str]
-    valid_masks: list[int]
-    sum_fee: list[int]
-    sum_vsize: list[int]
-    enumerated_states: int
+def _item_ref(index: int, kind: str, txid: str | None = None) -> dict:
+    ref = {"item_index": index, "item_kind": kind}
+    if txid is not None:
+        ref["txid"] = txid
+    return ref
 
 
-def _find_cycle(txs: dict[str, UnconfirmedTxIn]) -> list[str]:
-    """DFS 找一条依赖环，返回环上 txid（找不到返回 []）。"""
-    color: dict[str, int] = {tid: 0 for tid in txs}  # 0 未访问 1 在栈上 2 完成
-    stack: list[str] = []
-
-    def dfs(node: str) -> list[str] | None:
-        color[node] = 1
-        stack.append(node)
-        for dep in txs[node].depends_on:
-            if dep not in txs:
-                continue  # 缺失引用在调用前已单独报错
-            if color[dep] == 0:
-                found = dfs(dep)
-                if found:
-                    return found
-            elif color[dep] == 1:
-                start = stack.index(dep)
-                return stack[start:] + [dep]
-        stack.pop()
-        color[node] = 2
-        return None
-
-    for tid in txs:
-        if color[tid] == 0:
-            cycle = dfs(tid)
-            if cycle:
-                return cycle
-    return []
+def _sibling_leaf_range(position: int, level: int, tx_count: int) -> tuple[int, int]:
+    """position 处节点在 level 层的兄弟节点所覆盖的叶子区间 [lo, hi)。"""
+    node_idx = position >> level
+    sib_idx = node_idx ^ 1
+    lo = sib_idx << level
+    hi = min(tx_count, lo + (1 << level))
+    return lo, hi
 
 
-def build_graph(req: QuoteRequest) -> Graph:
-    txs: dict[str, UnconfirmedTxIn] = {}
-    duplicates: list[str] = []
-    for tx in req.transactions:
-        if tx.txid in txs:
-            duplicates.append(tx.txid)
-        else:
-            txs[tx.txid] = tx
-    if duplicates:
-        raise QuoteInputError(
-            "duplicate_txid",
-            "transactions 中存在重复 txid，每笔未确认交易只能录入一次",
-            {"duplicate_txids": sorted(set(duplicates))},
+def _is_odd_last(position: int, level: int, tx_count: int) -> bool:
+    """该节点在 level 层是否为“奇数层末项”（必须与自身配对）。"""
+    width = level_width(tx_count, level)
+    idx = position >> level
+    return width % 2 == 1 and idx == width - 1
+
+
+def _structural_check_entry(
+    entry: BundleEntryIn,
+    tx_count: int,
+    depth: int,
+    index: int,
+    *,
+    kind: str,
+) -> None:
+    """合并件条目的结构校验：位置、层号合法性、自配对层省略等。"""
+    ref = _item_ref(index, kind, entry.txid)
+    if entry.position >= tx_count:
+        raise ProofInputError(
+            "position_out_of_range",
+            f"第 {index} 份凭证的 position={entry.position} 超出交易总数 {tx_count}",
+            {**ref, "position": entry.position, "tx_count": tx_count},
         )
-
-    if req.payment_txid not in txs:
-        raise QuoteInputError(
-            "payment_not_found",
-            "payment_txid 必须是 transactions 中录入的一笔未确认交易",
-            {"payment_txid": req.payment_txid},
+    if len(entry.sibling_levels) != len(entry.sibling_hashes):
+        raise ProofInputError(
+            "level_hash_length_mismatch",
+            f"第 {index} 份凭证的 sibling_levels 与 sibling_hashes 数量不一致",
+            ref,
         )
-
-    missing: dict[str, list[str]] = {}
-    for tx in req.transactions:
-        absent = sorted({d for d in tx.depends_on if d not in txs})
-        if absent:
-            missing[tx.txid] = absent
-    if missing:
-        raise QuoteInputError(
-            "missing_dependency",
-            "存在 depends_on 引用了未录入的交易；请补全全部相关未确认祖先，"
-            "已确认的来源请放到 funding_utxos 中",
-            {"missing": missing},
+    levels = entry.sibling_levels
+    if any(lv < 0 or lv >= depth for lv in levels):
+        raise ProofInputError(
+            "level_out_of_range",
+            f"第 {index} 份凭证存在超出树深 [0, {depth}) 的层号",
+            {**ref, "depth": depth, "sibling_levels": levels},
         )
-
-    cycle = _find_cycle(txs)
-    if cycle:
-        raise QuoteInputError(
-            "dependency_cycle",
-            "依赖关系存在环，无法确定确认顺序",
-            {"cycle": cycle},
+    if len(set(levels)) != len(levels) or levels != sorted(levels):
+        raise ProofInputError(
+            "levels_not_strictly_increasing",
+            f"第 {index} 份凭证的 sibling_levels 必须严格递增且不重复",
+            ref,
         )
+    for lv in levels:
+        if _is_odd_last(entry.position, lv, tx_count):
+            raise ProofInputError(
+                "self_pair_level_included",
+                f"第 {index} 份凭证在第 {lv} 层是奇数层末项，应与自身配对，"
+                "该层不存在兄弟哈希，必须从旁支中省略",
+                {**ref, "level": lv},
+            )
 
-    if req.payment_change.txid != req.payment_txid:
-        raise QuoteInputError(
-            "change_outpoint_mismatch",
-            "payment_change.txid 必须等于 payment_txid（找零是付款交易的输出）",
+
+def verify_bundle_crypto(
+    merkle_root: str,
+    tx_count: int,
+    entries: list[BundleEntryIn],
+) -> str:
+    """对合并件做纯密码学重算，返回重算根；与可信根不符则抛 ProofInputError。
+
+    校验内容：
+    - 位置 / 层号结构、重复位置与重复 txid；
+    - 旁支最小性：完全覆盖的兄弟子树不得再带哈希，缺失的外部旁支必须报错；
+    - 奇数层末项强制自配对；
+    - 不同条目对同一外部旁支给出的哈希必须一致；
+    - 重算根必须等于可信根。
+    """
+    depth = merkle_depth(tx_count)
+    covered: dict[int, BundleEntryIn] = {}
+    seen_txids: set[str] = set()
+    for i, entry in enumerate(entries):
+        _structural_check_entry(entry, tx_count, depth, i, kind="bundle-entry")
+        if entry.position in covered:
+            raise ProofInputError(
+                "duplicate_position",
+                f"合并件中 position={entry.position} 出现了多次",
+                {"position": entry.position},
+            )
+        if entry.txid in seen_txids:
+            raise ProofInputError(
+                "duplicate_txid",
+                f"合并件中 txid {entry.txid} 出现了多次",
+                {"txid": entry.txid},
+            )
+        covered[entry.position] = entry
+        seen_txids.add(entry.txid)
+
+    covered_positions = set(covered)
+    external: dict[tuple[int, int], str] = {}
+
+    # 逐条目校验旁支最小性，并汇总外部旁支哈希表 (level, sibling_idx) -> hash
+    for i, entry in enumerate(entries):
+        path = dict(zip(entry.sibling_levels, entry.sibling_hashes))
+        for level, sibling_hash in path.items():
+            lo, hi = _sibling_leaf_range(entry.position, level, tx_count)
+            if all(p in covered_positions for p in range(lo, hi)):
+                raise ProofInputError(
+                    "redundant_internal_sibling",
+                    f"第 {i} 个条目在第 {level} 层的兄弟子树已被合并件完全覆盖，"
+                    "该层可由其它条目重算，携带哈希违反最小旁支约定",
+                    {"item_index": i, "level": level, "txid": entry.txid},
+                )
+            sib_idx = (entry.position >> level) ^ 1
+            key = (level, sib_idx)
+            if key in external and external[key] != sibling_hash:
+                raise ProofInputError(
+                    "inconsistent_sibling_hash",
+                    f"不同条目对第 {level} 层节点 {sib_idx} 给出了不同的兄弟哈希",
+                    {
+                        "level": level,
+                        "node_index": sib_idx,
+                        "hash_a": external[key],
+                        "hash_b": sibling_hash,
+                    },
+                )
+            external[key] = sibling_hash
+
+    # 全局自底向上重算：内部节点用已覆盖条目，外部节点查旁支表，奇数末项自配对
+    current: dict[int, str] = {e.position: e.txid for e in entries}
+    width = tx_count
+    for level in range(depth):
+        nxt: dict[int, str] = {}
+        for idx, node_hash in current.items():
+            if idx % 2 == 0:
+                if width % 2 == 1 and idx == width - 1:
+                    nxt[idx // 2] = parent_hash(node_hash, node_hash)
+                    continue
+                sib_idx = idx + 1
+                right = current.get(sib_idx)
+                if right is None:
+                    right = external.get((level, sib_idx))
+                    if right is None:
+                        raise ProofInputError(
+                            "missing_external_sibling",
+                            f"重算到第 {level} 层时缺少节点 {sib_idx} 的外部旁支哈希",
+                            {"level": level, "node_index": sib_idx},
+                        )
+                nxt[idx // 2] = parent_hash(node_hash, right)
+            else:
+                sib_idx = idx - 1
+                left = current.get(sib_idx)
+                if left is None:
+                    left = external.get((level, sib_idx))
+                    if left is None:
+                        raise ProofInputError(
+                            "missing_external_sibling",
+                            f"重算到第 {level} 层时缺少节点 {sib_idx} 的外部旁支哈希",
+                            {"level": level, "node_index": sib_idx},
+                        )
+                nxt[idx // 2] = parent_hash(left, node_hash)
+        current = nxt
+        width = (width + 1) // 2
+
+    if set(current) != {0}:
+        raise ProofInputError(
+            "tree_reconstruction_failed",
+            "合并件未能收敛到唯一根节点，条目位置集合无法构成连通的重算路径",
+        )
+    return current[0]
+
+
+# --------------------------------------------------------------------------- #
+# 单笔证明 / 合并件的逐份核验
+# --------------------------------------------------------------------------- #
+
+
+def _check_proof(item: MerkleProofIn, *, root: str, tx_count: int, index: int) -> dict[int, tuple[str, dict[int, str]]]:
+    """核验单笔证明，返回 {position: (txid, 全层路径 dict)}。"""
+    from .merkle import eval_proof
+
+    ref = _item_ref(index, "proof", item.txid)
+    if item.position >= tx_count:
+        raise ProofInputError(
+            "position_out_of_range",
+            f"第 {index} 份证明的 position={item.position} 超出交易总数 {tx_count}",
+            {**ref, "position": item.position, "tx_count": tx_count},
+        )
+    try:
+        rebuilt = eval_proof(item.txid, item.position, item.siblings, tx_count)
+    except ValueError as exc:
+        raise ProofInputError(
+            "invalid_proof_path",
+            f"第 {index} 份证明路径不合法：{exc}",
+            ref,
+        ) from exc
+    if rebuilt != root:
+        raise ProofInputError(
+            "root_mismatch",
+            f"第 {index} 份证明重算根与可信 Merkle 根不符，整批拒绝",
             {
-                "payment_txid": req.payment_txid,
-                "payment_change_txid": req.payment_change.txid,
+                **ref,
+                "trusted_root": root,
+                "rebuilt_root": rebuilt,
             },
         )
-
-    # 付款祖先闭包
-    ancestor_ids: set[str] = set()
-    worklist = list(txs[req.payment_txid].depends_on)
-    while worklist:
-        tid = worklist.pop()
-        if tid in ancestor_ids or tid == req.payment_txid:
-            continue
-        ancestor_ids.add(tid)
-        worklist.extend(txs[tid].depends_on)
-
-    ancestors = [tx for tx in req.transactions if tx.txid in ancestor_ids]
-    # 防御：闭包不应回到 payment（环已排除）
-    ancestor_index = {tx.txid: i for i, tx in enumerate(ancestors)}
-
-    relevant_ids = [req.payment_txid] + [tx.txid for tx in ancestors]
-    relevant_set = set(relevant_ids)
-    ignored_txids = [tx.txid for tx in req.transactions if tx.txid not in relevant_set]
-
-    m = len(ancestors)
-    size = 1 << m
-
-    # 每个祖先依赖闭包对应的 bit 掩码（只含 A 内祖先）
-    required_bits: list[int] = [0] * m
-    for i, tx in enumerate(ancestors):
-        bits = 0
-        stack = list(tx.depends_on)
-        seen: set[str] = set()
-        while stack:
-            dep = stack.pop()
-            if dep in seen:
-                continue
-            seen.add(dep)
-            if dep in ancestor_index:
-                j = ancestor_index[dep]
-                bits |= 1 << j
-                stack.extend(txs[dep].depends_on)
-        required_bits[i] = bits
-
-    sum_fee = [0] * size
-    sum_vsize = [0] * size
-    req_mask = [0] * size
-    valid_masks: list[int] = []
-    all_bits = size - 1
-
-    for mask in range(size):
-        if mask:
-            low = mask & -mask
-            i = low.bit_length() - 1
-            prev = mask ^ low
-            tx = ancestors[i]
-            sum_fee[mask] = sum_fee[prev] + tx.fee_sats
-            sum_vsize[mask] = sum_vsize[prev] + tx.vsize
-            req_mask[mask] = req_mask[prev] | required_bits[i]
-        # 依赖闭包：选中集合必须包含每个选中祖先的全部祖先
-        if (req_mask[mask] & (all_bits ^ mask)) == 0:
-            valid_masks.append(mask)
-
-    return Graph(
-        txs=txs,
-        payment_id=req.payment_txid,
-        ancestors=ancestors,
-        ancestor_index=ancestor_index,
-        relevant_ids=relevant_ids,
-        ignored_txids=ignored_txids,
-        valid_masks=valid_masks,
-        sum_fee=sum_fee,
-        sum_vsize=sum_vsize,
-        enumerated_states=len(valid_masks),
-    )
+    return {item.position: (item.txid, {lv: h for lv, h in enumerate(item.siblings)})}
 
 
-# --------------------------------------------------------------------------- #
-# 费率展示工具
-# --------------------------------------------------------------------------- #
-
-
-def target_to_fraction(target: Decimal) -> Fraction:
-    return Fraction(str(target))
-
-
-def rate_display(rate: Fraction, digits: int = 6) -> str:
-    """仅用于展示的十进制近似（判定一律用精确 Fraction）。"""
-    value = Decimal(rate.numerator) / Decimal(rate.denominator)
-    quantum = Decimal(1).scaleb(-digits)
-    text = format(value.quantize(quantum), "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text or "0"
-
-
-def own_rate(tx: UnconfirmedTxIn) -> str:
-    return rate_display(Fraction(tx.fee_sats, tx.vsize), digits=3)
-
-
-# --------------------------------------------------------------------------- #
-# 单组合分析
-# --------------------------------------------------------------------------- #
-
-
-@dataclass
-class OptionSpec:
-    option_id: str
-    uses_funding: bool
-    child_inputs: list[ChildInput]
-    input_total_sats: int
-    child_vsize: int
-
-
-def _confirmed_ancestor_models(graph: Graph, mask: int) -> list[ConfirmedAncestor]:
-    result: list[ConfirmedAncestor] = []
-    for i, tx in enumerate(graph.ancestors):
-        if mask & (1 << i):
-            result.append(
-                ConfirmedAncestor(
-                    txid=tx.txid,
-                    label=tx.label,
-                    fee_sats=tx.fee_sats,
-                    vsize=tx.vsize,
-                    own_rate_sat_vb=own_rate(tx),
-                )
-            )
+def _check_bundle(
+    item: MerkleBundleIn, *, root: str, tx_count: int, index: int
+) -> dict[int, tuple[str, dict[int, str]]]:
+    """核验先前合并件，返回其全部条目的 {position: (txid, 稀疏路径 dict)}。"""
+    ref = _item_ref(index, "bundle")
+    if item.merkle_root != root:
+        raise ProofInputError(
+            "bundle_root_mismatch",
+            f"第 {index} 份合并件声明的 Merkle 根与本次可信根不一致，整批拒绝",
+            {
+                **ref,
+                "trusted_root": root,
+                "bundle_root": item.merkle_root,
+            },
+        )
+    if item.tx_count != tx_count:
+        raise ProofInputError(
+            "bundle_tx_count_mismatch",
+            f"第 {index} 份合并件的 tx_count={item.tx_count} 与本次交易总数 {tx_count} 不一致",
+            {**ref, "tx_count": tx_count, "bundle_tx_count": item.tx_count},
+        )
+    rebuilt = verify_bundle_crypto(root, tx_count, item.entries)
+    if rebuilt != root:
+        raise ProofInputError(
+            "root_mismatch",
+            f"第 {index} 份合并件重算根与可信 Merkle 根不符，整批拒绝",
+            {**ref, "trusted_root": root, "rebuilt_root": rebuilt},
+        )
+    result: dict[int, tuple[str, dict[int, str]]] = {}
+    for entry in item.entries:
+        result[entry.position] = (
+            entry.txid,
+            dict(zip(entry.sibling_levels, entry.sibling_hashes)),
+        )
     return result
 
 
-def _remaining_ids(graph: Graph, mask: int) -> list[str]:
-    ids = [graph.payment_id]
-    for i, tx in enumerate(graph.ancestors):
-        if not (mask & (1 << i)):
-            ids.append(tx.txid)
-    return ids
-
-
-def _build_tightest_state(
-    graph: Graph,
-    required_fee: int,
-    child_vsize: int,
-    target: Fraction,
-    target_text: str,
-    total_u_fee: int,
-    total_u_vsize: int,
-) -> TightestState:
-    """在给定整数手续费下，找合计费率最低（最吃紧）的合法确认集合。
-
-    热路径全部用整数交叉相乘比较分数，避免逐集合构造 Fraction。
-    """
-    best_mask: int | None = None
-    best_num = 0
-    best_den = 1
-    best_popcount = -1
-    best_key: tuple[str, ...] | None = None
-
-    def mask_key(m: int) -> tuple[str, ...]:
-        return tuple(
-            graph.ancestors[i].txid for i in range(len(graph.ancestors)) if m & (1 << i)
-        )
-
-    for mask in graph.valid_masks:
-        pkg_fee = required_fee + total_u_fee - graph.sum_fee[mask]
-        pkg_vsize = child_vsize + total_u_vsize - graph.sum_vsize[mask]
-        popcount = mask.bit_count()
-
-        take = False
-        if best_mask is None:
-            take = True
-        else:
-            lhs = pkg_fee * best_den
-            rhs = best_num * pkg_vsize
-            if lhs < rhs:  # pkg_rate < best_rate
-                take = True
-            elif lhs == rhs:
-                # 平手时优先“确认了更多祖先”的最晚状态；再按 txid 字典序
-                if popcount > best_popcount:
-                    take = True
-                elif popcount == best_popcount:
-                    key = mask_key(mask)
-                    if best_key is None:
-                        best_key = mask_key(best_mask)
-                    if key < best_key:
-                        take = True
-        if take:
-            best_mask = mask
-            best_num = pkg_fee
-            best_den = pkg_vsize
-            best_popcount = popcount
-            best_key = None  # 惰性，下次字典序比较时再算
-
-    assert best_mask is not None
-    best_rate = Fraction(best_num, best_den)
-
-    confirmed = _confirmed_ancestor_models(graph, best_mask)
-
-    # “驱动祖先”：该确认集合中自身费率最高者（整数交叉相乘比较）
-    driver: ConfirmedAncestor | None = None
-    driver_note: str | None = None
-    chosen_i: int | None = None
-    d_num = d_den = 0
-    for i, tx in enumerate(graph.ancestors):
-        if not (best_mask & (1 << i)):
-            continue
-        if chosen_i is None or tx.fee_sats * d_den > d_num * tx.vsize:
-            chosen_i, d_num, d_den = i, tx.fee_sats, tx.vsize
-    if chosen_i is not None:
-        dtx = graph.ancestors[chosen_i]
-        driver = ConfirmedAncestor(
-            txid=dtx.txid,
-            label=dtx.label,
-            fee_sats=dtx.fee_sats,
-            vsize=dtx.vsize,
-            own_rate_sat_vb=own_rate(dtx),
-        )
-        d_rate = Fraction(dtx.fee_sats, dtx.vsize)
-        if d_rate > target:
-            driver_note = (
-                f"其中 {dtx.label or short_txid(dtx.txid)} 自身费率 "
-                f"{own_rate(dtx)} sat/vB，高于目标 {target_text}；"
-                "它先确认会抽走相对充裕的手续费补贴，最容易使剩余包费率下滑"
-            )
-        else:
-            driver_note = (
-                f"该集合中自身费率最高的 {dtx.label or short_txid(dtx.txid)} 也只有 "
-                f"{own_rate(dtx)} sat/vB（目标 {target_text}）；"
-                "这个已确认集合主要由依赖闭包连带形成，吃紧来自整个剩余包的费率结构"
-            )
-
-    if best_mask == 0:
-        scenario = (
-            "初始状态最吃紧：尚无任何祖先确认，子交易必须独自把"
-            f"付款及全部 {len(graph.ancestors)} 个祖先托到目标费率"
-        )
-    else:
-        names = "、".join(a.label or short_txid(a.txid) for a in confirmed)
-        scenario = (
-            f"当祖先 {names} 已按依赖确认、而付款交易 {short_txid(graph.payment_id)} "
-            "仍未确认时最吃紧：这些已确认交易的手续费不再能补贴剩余包"
-        )
-
-    return TightestState(
-        scenario=scenario,
-        confirmed_ancestors=confirmed,
-        driver_ancestor=driver,
-        driver_note_zh=driver_note,
-        confirmed_count=len(confirmed),
-        no_ancestor_confirmed=best_mask == 0,
-        remaining_txids=_remaining_ids(graph, best_mask),
-        package_fee_sats=best_num,
-        package_vsize=best_den,
-        effective_rate_sat_vb=rate_display(best_rate),
-        effective_rate_exact=(
-            f"{best_rate.numerator}/{best_rate.denominator}"
-            if best_rate.denominator != 1
-            else str(best_rate.numerator)
-        ),
-        target_rate_sat_vb=target_text,
-        meets_target=best_rate >= target,
-    )
-
-
-def short_txid(txid: str) -> str:
-    return txid[:8] + "…"
-
-
-def _ceil_div(numerator: int, denominator: int) -> int:
-    """ceil(numerator / denominator)，denominator > 0，整数精确运算。"""
-    return -((-numerator) // denominator)
-
-
-def analyze_option(
-    req: QuoteRequest,
-    graph: Graph,
-    spec: OptionSpec,
-    target: Fraction,
-    target_text: str,
-    total_u_fee: int,
-    total_u_vsize: int,
-    min_h: int,
-) -> OptionQuote:
-    # h(S) = target 分母归一后的 target_n*V_S - target_d*F_S；
-    # min_g = min_h / target_d。
-    tn, td = target.numerator, target.denominator
-    worst_need_num = tn * (spec.child_vsize + total_u_vsize) - td * total_u_fee - min_h
-    required_fee = max(0, _ceil_div(worst_need_num, td))
-
-    max_fee = spec.input_total_sats - req.change_min_sats
-    feasible = required_fee <= max_fee
-    shortfall = max(0, required_fee - max_fee) if not feasible else 0
-
-    reason_code = None
-    reason_zh = None
-    change_output: int | None = None
-    if feasible:
-        change_output = spec.input_total_sats - required_fee
-    else:
-        if spec.input_total_sats < req.change_min_sats:
-            reason_code = "input_below_change_floor"
-            reason_zh = (
-                f"输入合计 {spec.input_total_sats} 聪本身已低于找零下限 "
-                f"{req.change_min_sats} 聪：即使零手续费也无法满足“唯一找零达下限”"
-            )
-        else:
-            reason_code = "fee_capacity_insufficient"
-            reason_zh = (
-                f"所有确认情形达标至少需要 {required_fee} 聪手续费，"
-                f"但找零下限只允许最多 {max_fee} 聪手续费，还差 {shortfall} 聪"
-            )
-
-    tightest = _build_tightest_state(
-        graph,
-        required_fee=required_fee,
-        child_vsize=spec.child_vsize,
-        target=target,
-        target_text=target_text,
-        total_u_fee=total_u_fee,
-        total_u_vsize=total_u_vsize,
-    )
-
-    return OptionQuote(
-        option_id=spec.option_id,
-        uses_funding=spec.uses_funding,
-        feasible=feasible,
-        selected=False,
-        child_inputs=spec.child_inputs,
-        input_total_sats=spec.input_total_sats,
-        child_vsize=spec.child_vsize,
-        required_fee_sats=required_fee,
-        max_fee_under_change_rule_sats=max_fee,
-        shortfall_sats=shortfall,
-        change_output_sats=change_output,
-        infeasible_reason_code=reason_code,
-        infeasible_reason_zh=reason_zh,
-        tightest_state=tightest,
-    )
-
-
 # --------------------------------------------------------------------------- #
-# 入口
+# 合并
 # --------------------------------------------------------------------------- #
 
 
-def build_option_specs(req: QuoteRequest) -> list[OptionSpec]:
-    change = req.payment_change
-    specs: list[OptionSpec] = [
-        OptionSpec(
-            option_id="change_only",
-            uses_funding=False,
-            child_inputs=[
-                ChildInput(
-                    role="payment_change",
-                    txid=change.txid,
-                    vout=change.vout,
-                    amount_sats=change.amount_sats,
-                    label=change.label or "付款找零",
-                    source_note=change.source_note,
-                    confirmations=change.confirmations,
+def _build_minimal_entries(
+    covered: dict[int, tuple[str, dict[int, str]]],
+    tx_count: int,
+) -> list[BundleEntryOut]:
+    """依据覆盖并集，把每条路径裁剪为只含外部旁支的最小条目。"""
+    covered_positions = set(covered)
+    depth = merkle_depth(tx_count)
+    entries: list[BundleEntryOut] = []
+    for position in sorted(covered_positions):
+        txid, source_path = covered[position]
+        kept_levels: list[int] = []
+        kept_hashes: list[str] = []
+        for level in range(depth):
+            if _is_odd_last(position, level, tx_count):
+                continue  # 自配对层，无兄弟
+            lo, hi = _sibling_leaf_range(position, level, tx_count)
+            if all(p in covered_positions for p in range(lo, hi)):
+                continue  # 兄弟子树已被完全覆盖，由其它条目重算
+            sibling_hash = source_path.get(level)
+            if sibling_hash is None:
+                # 理论上不可达：子集合并件省略的层必然是其内部层，并集后仍是内部层
+                raise ProofInputError(
+                    "missing_external_sibling",
+                    f"位置 {position} 的凭证缺少第 {level} 层外部旁支，无法完成合并",
+                    {"position": position, "level": level},
                 )
-            ],
-            input_total_sats=change.amount_sats,
-            child_vsize=req.change_only_child_vsize,
-        )
-    ]
-
-    seen_outpoints: set[tuple[str, int]] = {(change.txid, change.vout)}
-    for fu in req.funding_utxos:
-        op = (fu.txid, fu.vout)
-        if op in seen_outpoints:
-            raise QuoteInputError(
-                "duplicate_outpoint",
-                "补资 UTXO 与找零或其它补资 UTXO 引用了同一个 outpoint",
-                {"outpoint": f"{fu.txid}:{fu.vout}"},
-            )
-        seen_outpoints.add(op)
-        specs.append(
-            OptionSpec(
-                option_id=f"funding:{fu.txid}:{fu.vout}",
-                uses_funding=True,
-                child_inputs=[
-                    ChildInput(
-                        role="payment_change",
-                        txid=change.txid,
-                        vout=change.vout,
-                        amount_sats=change.amount_sats,
-                        label=change.label or "付款找零",
-                        source_note=change.source_note,
-                        confirmations=change.confirmations,
-                    ),
-                    ChildInput(
-                        role="funding",
-                        txid=fu.txid,
-                        vout=fu.vout,
-                        amount_sats=fu.amount_sats,
-                        label=fu.label or fu.source_note or "补资 UTXO",
-                        source_note=fu.source_note,
-                        confirmations=fu.confirmations,
-                    ),
-                ],
-                input_total_sats=change.amount_sats + fu.amount_sats,
-                child_vsize=fu.child_vsize,
+            kept_levels.append(level)
+            kept_hashes.append(sibling_hash)
+        entries.append(
+            BundleEntryOut(
+                txid=txid,
+                position=position,
+                sibling_levels=kept_levels,
+                sibling_hashes=kept_hashes,
             )
         )
-    return specs
+    return entries
 
 
-def calculate_quote(req: QuoteRequest) -> QuoteResponse:
-    graph = build_graph(req)
-    target = target_to_fraction(req.target_rate_sat_vb)
-    target_text = format(req.target_rate_sat_vb, "f")
-    specs = build_option_specs(req)
+def merge_proofs(req: MergeRequest) -> MergeResponse:
+    """逐份核验并合并；任一凭证不符即指出是哪份并拒绝整批。"""
+    root = req.merkle_root
+    tx_count = req.tx_count
+    covered: dict[int, tuple[str, dict[int, str]]] = {}
 
-    payment = graph.txs[graph.payment_id]
-    total_u_fee = payment.fee_sats + sum(t.fee_sats for t in graph.ancestors)
-    total_u_vsize = payment.vsize + sum(t.vsize for t in graph.ancestors)
-
-    # 全局最紧赤字：min_S [target_n*V_S - target_d*F_S]，所有组合共用
-    tn, td = target.numerator, target.denominator
-    min_h = min(
-        tn * graph.sum_vsize[mask] - td * graph.sum_fee[mask]
-        for mask in graph.valid_masks
-    )
-
-    options = [
-        analyze_option(
-            req,
-            graph,
-            spec,
-            target,
-            target_text,
-            total_u_fee,
-            total_u_vsize,
-            min_h,
-        )
-        for spec in specs
-    ]
-
-    feasible_indexes = [i for i, opt in enumerate(options) if opt.feasible]
-    selected: SelectedQuote | None = None
-    summary: str
-    status: str
-
-    warnings: list[str] = []
-    for fu in req.funding_utxos:
-        if fu.confirmations == 0:
-            warnings.append(
-                f"补资 UTXO {short_txid(fu.txid)}:{fu.vout} 报告 confirmations=0；"
-                "本服务按“补资来自已确认交易、不引入额外祖先”处理，请调用方自行核实"
-            )
-
-    if not feasible_indexes:
-        status = "infeasible"
-        lines = "；".join(
-            f"{opt.option_id} 至少需 {opt.required_fee_sats} 聪、"
-            f"规则上限 {opt.max_fee_under_change_rule_sats} 聪"
-            for opt in options
-        )
-        summary = (
-            "无解：在“子交易只花付款找零、最多再加一个补资 UTXO，且扣费后只保留一笔"
-            f"不低于 {req.change_min_sats} 聪找零”的限制下，没有任何组合能保证付款在任意"
-            f"依赖确认顺序下合计费率达到 {target_text} 聪/vB。{lines}"
-        )
-    else:
-        # 最低手续费；平手时优先不补资，再优先调用方提供顺序靠前者
-        best_i = min(
-            feasible_indexes,
-            key=lambda i: (
-                options[i].required_fee_sats,
-                1 if options[i].uses_funding else 0,
-                i,
-            ),
-        )
-        chosen = options[best_i]
-        chosen.selected = True
-
-        if chosen.option_id == "change_only":
-            reason = (
-                f"只花付款找零即可：在全部 {len([o for o in options if o.feasible])} 个"
-                f"可行组合中，本组合所需手续费最低（{chosen.required_fee_sats} 聪），"
-                "且无需动用补资 UTXO"
-            )
+    for index, item in enumerate(req.items):
+        if item.kind == "proof":
+            part = _check_proof(item, root=root, tx_count=tx_count, index=index)
         else:
-            co = options[0]
-            if not co.feasible:
-                reason = (
-                    f"只花付款找零不可行（{co.infeasible_reason_zh}）；"
-                    f"加用一个补资 UTXO 后，{chosen.option_id} 以最低手续费 "
-                    f"{chosen.required_fee_sats} 聪成为中选方案"
-                )
+            part = _check_bundle(item, root=root, tx_count=tx_count, index=index)
+
+        for position, (txid, _path) in part.items():
+            if position in covered:
+                old_txid = covered[position][0]
+                if old_txid != txid:
+                    raise ProofInputError(
+                        "conflicting_position_txid",
+                        f"第 {index} 份凭证与先前凭证在同一位置 {position} "
+                        "声明了不同 txid，整批拒绝",
+                        {
+                            "item_index": index,
+                            "position": position,
+                            "txid_a": old_txid,
+                            "txid_b": txid,
+                        },
+                    )
+                # 同一笔付款的重复凭证：保留旁支更全的一份路径并集
+                merged_path = dict(covered[position][1])
+                merged_path.update(_path_from(part, position))
+                covered[position] = (txid, merged_path)
             else:
-                reason = (
-                    f"只花付款找零本身可行（最低 {co.required_fee_sats} 聪），"
-                    f"但按给定的各组合虚拟大小，{chosen.option_id} 达到同样保证只需 "
-                    f"{chosen.required_fee_sats} 聪、手续费更低，故按最低手续费原则中选"
-                )
+                covered[position] = (txid, dict(_path_from(part, position)))
 
-        selected = SelectedQuote(
-            option_id=chosen.option_id,
-            selection_reason_zh=reason,
-            child_inputs=chosen.child_inputs,
-            child_fee_sats=chosen.required_fee_sats,
-            child_vsize=chosen.child_vsize,
-            change_output_sats=chosen.change_output_sats or 0,
-            change_min_sats=req.change_min_sats,
-            tightest_state=chosen.tightest_state,
-        )
-        status = "quoted"
-        input_desc = "付款找零" if not chosen.uses_funding else "付款找零 + 1 个补资 UTXO"
-        summary = (
-            f"有解：{input_desc}，子交易手续费 {chosen.required_fee_sats} 聪，"
-            f"唯一找零 {chosen.change_output_sats} 聪（下限 {req.change_min_sats}）。"
-            f"已枚举 {graph.enumerated_states} 个依赖合法的已确认祖先集合，"
-            "可保证付款未确认期间任意祖先先确认，合计费率均达标。"
+    entries = _build_minimal_entries(covered, tx_count)
+
+    # 自检：构造出的合并件必须独立重算出可信根
+    rebuilt = verify_bundle_crypto(root, tx_count, entries)
+    if rebuilt != root:
+        raise ProofInputError(
+            "root_mismatch",
+            "合并件自检失败：裁剪后的最小旁支无法重算出可信根",
+            {"trusted_root": root, "rebuilt_root": rebuilt},
         )
 
-    return QuoteResponse(
-        feasible=selected is not None,
-        status=status,
-        summary_zh=summary,
-        target_rate_sat_vb=target_text,
-        payment_txid=req.payment_txid,
-        ancestor_count=len(graph.ancestors),
-        enumerated_states=graph.enumerated_states,
-        ignored_txids=graph.ignored_txids,
-        selected=selected,
-        options=options,
-        warnings=warnings,
+    bundle = MerkleBundleOut(
+        merkle_root=root,
+        tx_count=tx_count,
+        entry_count=len(entries),
+        entries=entries,
+    )
+    return MergeResponse(
+        summary_zh=(
+            f"本批 {len(req.items)} 份凭证全部核验通过；合并件覆盖 {len(entries)} 笔付款，"
+            "已按最小旁支裁剪并独立重算根通过"
+        ),
+        merkle_root=root,
+        tx_count=tx_count,
+        batch_item_count=len(req.items),
+        bundle=bundle,
+    )
+
+
+def _path_from(
+    part: dict[int, tuple[str, dict[int, str]]], position: int
+) -> dict[int, str]:
+    return part[position][1]
+
+
+# --------------------------------------------------------------------------- #
+# 审计员验件
+# --------------------------------------------------------------------------- #
+
+
+def verify_bundle(req: VerifyRequest) -> VerifyResponse:
+    """审计员验件：可信根、交易总数、txid 清单、密码学重算全部通过才算 valid。"""
+    root = req.merkle_root
+    tx_count = req.tx_count
+    expected = req.expected_txids
+    bundle = req.bundle
+    base = {
+        "merkle_root": root,
+        "tx_count": tx_count,
+        "expected_count": len(expected),
+        "bundle_entry_count": len(bundle.entries),
+    }
+
+    def fail(code: str, message_zh: str, details: dict | None = None) -> VerifyResponse:
+        return VerifyResponse(
+            valid=False,
+            summary_zh=f"验件不通过：{message_zh}",
+            matched_txids=[],
+            failure={"code": code, "message_zh": message_zh, "details": details or {}},
+            **base,
+        )
+
+    if len(set(expected)) != len(expected):
+        # 清单本身不合法，按请求错误由上层转 422
+        raise ProofInputError(
+            "duplicate_expected_txid",
+            "待核对 txid 清单存在重复项，审计清单必须是唯一集合",
+            {"duplicates": sorted({t for t in expected if expected.count(t) > 1})},
+        )
+
+    if bundle.tx_count != tx_count:
+        return fail(
+            "tx_count_mismatch",
+            f"合并件声明 tx_count={bundle.tx_count}，与审计员持有的交易总数 {tx_count} 不一致",
+            {"trusted_tx_count": tx_count, "bundle_tx_count": bundle.tx_count},
+        )
+    if bundle.merkle_root != root:
+        return fail(
+            "root_mismatch",
+            "合并件声明的 Merkle 根与审计员可信根不一致",
+            {"trusted_root": root, "bundle_root": bundle.merkle_root},
+        )
+
+    bundle_txids = [e.txid for e in bundle.entries]
+    expected_set = set(expected)
+    bundle_set = set(bundle_txids)
+    if len(bundle_txids) != len(bundle_set):
+        return fail(
+            "duplicate_txid",
+            "合并件内部存在重复 txid，条目不合法",
+            {"duplicates": sorted({t for t in bundle_txids if bundle_txids.count(t) > 1})},
+        )
+    missing = sorted(expected_set - bundle_set)
+    extra = sorted(bundle_set - expected_set)
+    if missing or extra:
+        return fail(
+            "txid_set_mismatch",
+            "合并件覆盖的付款与待核对清单不一致（少一笔或多一笔均不通过）",
+            {"missing_txids": missing, "extra_txids": extra},
+        )
+
+    try:
+        rebuilt = verify_bundle_crypto(root, tx_count, bundle.entries)
+    except ProofInputError as exc:
+        return fail(exc.code, exc.message_zh, exc.details)
+
+    if rebuilt != root:
+        return fail(
+            "root_mismatch",
+            "按合并件旁支重算的 Merkle 根与可信根不符",
+            {"trusted_root": root, "rebuilt_root": rebuilt},
+        )
+
+    matched = [e.txid for e in sorted(bundle.entries, key=lambda e: e.position)]
+    return VerifyResponse(
+        valid=True,
+        summary_zh=(
+            f"验件通过：合并件覆盖的 {len(matched)} 笔付款与待核对清单完全一致，"
+            "且仅凭合并件旁支重算的 Merkle 根等于可信根"
+        ),
+        matched_txids=matched,
+        failure=None,
+        **base,
     )

@@ -1,201 +1,191 @@
-"""合成数据：供 /docs 示例与 GET /api/demo 使用（非真实交易）。"""
+"""合成数据：供 /docs 示例与 GET /api/demo 使用（全部为虚构数据，离线生成）。
+
+构造一个 13 笔交易的合成区块：13 -> 7 -> 4 -> 2 -> 1，叶子层与第 1 层都是奇数，
+天然覆盖“末项与自身配对”规则。钱包的 5 笔付款散落在不同位置，演示：
+① 一次提交 5 份单笔证明直接合并；
+② 拆成 3 + 2 两批，先各自合并、再把两个合并件合并，结果与①完全相同；
+③ 审计员拿可信根 + txid 清单验件；
+④ 一份被篡改的证明导致整批被拒并指出是哪份。
+"""
 
 from __future__ import annotations
 
 import hashlib
 from typing import Any
 
+from .merkle import build_tree, make_proof
 
-def txid(tag: str) -> str:
-    """由标签生成确定性的 64 位十六进制假 txid。"""
-    return hashlib.sha256(f"offline-cpfp-demo/v1/{tag}".encode()).hexdigest()
+BLOCK_TAG = "offline-merkle-demo/v2/block-888888"
+TX_COUNT = 13
+# 钱包在该块中的 5 笔付款位置（散落在奇数/偶数、自配对等不同情形）
+PAYMENT_POSITIONS = [0, 3, 5, 8, 12]
+BATCH_A_POSITIONS = [0, 5, 12]
+BATCH_B_POSITIONS = [3, 8]
 
+
+def demo_txid(index: int) -> str:
+    """由位置生成确定性的 64 位假 txid（显示字节序 hex）。"""
+    return hashlib.sha256(f"{BLOCK_TAG}/tx/{index}".encode()).hexdigest()
+
+
+def build_demo_block() -> dict[str, Any]:
+    """构造合成区块：返回 txids、各层节点与可信 Merkle 根。"""
+    txids = [demo_txid(i) for i in range(TX_COUNT)]
+    levels = build_tree(txids)
+    return {
+        "block_note": "合成区块，数据全部虚构；13 笔交易，叶子层/第一层均为奇数，含自配对",
+        "tx_count": TX_COUNT,
+        "txids": txids,
+        "tree_levels": levels,
+        "merkle_root": levels[-1][0],
+    }
+
+
+def proof_item(position: int, block: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "kind": "proof",
+        "txid": block["txids"][position],
+        "position": position,
+        "siblings": make_proof(block["txids"], position),
+    }
+
+
+BLOCK = build_demo_block()
+TRUSTED_ROOT = BLOCK["merkle_root"]
+PAYMENT_TXIDS = [BLOCK["txids"][p] for p in PAYMENT_POSITIONS]
 
 # --------------------------------------------------------------------------- #
-# 示例 1（默认）：找零不够，需要加一个补资 UTXO；最吃紧时高费祖先已确认
+# 示例 1（默认）：5 份单笔证明一次合并
 # --------------------------------------------------------------------------- #
 
-ROOT = txid("root-shared-a1")
-HIGHFEE = txid("high-fee-a2")
-LOWFEE_B = txid("low-fee-b1")
-PAYMENT = txid("payment-p")
-OTHER = txid("unrelated-x")
-FUND_TINY = txid("confirmed-funding-tiny")
-FUND_MAIN = txid("confirmed-funding-main")
-FUND_HEAVY = txid("confirmed-funding-heavy")
+EXAMPLE_MERGE_ONCE: dict[str, Any] = {
+    "merkle_root": TRUSTED_ROOT,
+    "tx_count": TX_COUNT,
+    "items": [proof_item(p, BLOCK) for p in PAYMENT_POSITIONS],
+}
 
-EXAMPLE_FUNDING_NEEDED: dict[str, Any] = {
-    "target_rate_sat_vb": "10",
-    "payment_txid": PAYMENT,
-    "transactions": [
-        {
-            "txid": ROOT,
-            "label": "A1 共享根祖先",
-            "fee_sats": 500,
-            "vsize": 250,
-            "depends_on": [],
-        },
-        {
-            "txid": HIGHFEE,
-            "label": "A2 高费祖先（自身 20 sat/vB）",
-            "fee_sats": 4000,
-            "vsize": 200,
-            "depends_on": [ROOT],
-        },
-        {
-            "txid": LOWFEE_B,
-            "label": "B1 低费分支祖先（依赖同一个 A1）",
-            "fee_sats": 600,
-            "vsize": 300,
-            "depends_on": [ROOT],
-        },
-        {
-            "txid": PAYMENT,
-            "label": "P 待加速付款（依赖 A2、B1）",
-            "fee_sats": 1000,
-            "vsize": 250,
-            "depends_on": [HIGHFEE, LOWFEE_B],
-        },
-        {
-            "txid": OTHER,
-            "label": "X 与付款无关的其它未确认交易",
-            "fee_sats": 9999,
-            "vsize": 111,
-            "depends_on": [],
-        },
-    ],
-    "payment_change": {
-        "txid": PAYMENT,
-        "vout": 1,
-        "amount_sats": 6000,
-        "label": "付款找零",
-        "source_note": "来自未确认付款交易 P 的 1 号输出",
-        "confirmations": 0,
-    },
-    "change_min_sats": 2000,
-    "change_only_child_vsize": 110,
-    "funding_utxos": [
-        {
-            "txid": FUND_TINY,
-            "vout": 0,
-            "amount_sats": 500,
-            "child_vsize": 148,
-            "label": "F0 小额补资（不够）",
-            "source_note": "已确认交易中的旧 UTXO（合成来源）",
-            "confirmations": 3,
-        },
-        {
-            "txid": FUND_MAIN,
-            "vout": 2,
-            "amount_sats": 2500,
-            "child_vsize": 148,
-            "label": "F1 主补资 UTXO",
-            "source_note": "已确认交易中的收款 UTXO（合成来源）",
-            "confirmations": 12,
-        },
-        {
-            "txid": FUND_HEAVY,
-            "vout": 0,
-            "amount_sats": 10000,
-            "child_vsize": 205,
-            "label": "F2 大额但更重的旧地址 UTXO",
-            "source_note": "已确认交易，脚本类型导致子交易 vSize 更大（合成来源）",
-            "confirmations": 144,
-        },
-    ],
+# --------------------------------------------------------------------------- #
+# 示例 2：分批合并的第一批（3 份）与第二批（2 份）
+# 这两份请求可以各自先调用合并接口，拿到 bundle 后再用 EXAMPLE_MERGE_BUNDLES 合并
+# --------------------------------------------------------------------------- #
+
+EXAMPLE_MERGE_BATCH_A: dict[str, Any] = {
+    "merkle_root": TRUSTED_ROOT,
+    "tx_count": TX_COUNT,
+    "items": [proof_item(p, BLOCK) for p in BATCH_A_POSITIONS],
+}
+
+EXAMPLE_MERGE_BATCH_B: dict[str, Any] = {
+    "merkle_root": TRUSTED_ROOT,
+    "tx_count": TX_COUNT,
+    "items": [proof_item(p, BLOCK) for p in BATCH_B_POSITIONS],
 }
 
 
-# --------------------------------------------------------------------------- #
-# 示例 2：只用付款找零就够；最吃紧的是初始状态（无祖先确认）
-# --------------------------------------------------------------------------- #
+def bundle_item(bundle_response: dict[str, Any]) -> dict[str, Any]:
+    """把合并接口返回的 bundle 包装成可再次提交的 bundle 条目。"""
+    b = bundle_response["bundle"]
+    return {
+        "kind": "bundle",
+        "merkle_root": b["merkle_root"],
+        "tx_count": b["tx_count"],
+        "entries": b["entries"],
+    }
 
-PARENT2 = txid("ex2-parent")
-PAYMENT2 = txid("ex2-payment")
 
-EXAMPLE_CHANGE_ONLY_OK: dict[str, Any] = {
-    "target_rate_sat_vb": "5",
-    "payment_txid": PAYMENT2,
-    "transactions": [
-        {
-            "txid": PARENT2,
-            "label": "低费父交易（1 sat/vB）",
-            "fee_sats": 200,
-            "vsize": 200,
-            "depends_on": [],
-        },
-        {
-            "txid": PAYMENT2,
-            "label": "待加速付款 P",
-            "fee_sats": 2000,
-            "vsize": 400,
-            "depends_on": [PARENT2],
-        },
-    ],
-    "payment_change": {
-        "txid": PAYMENT2,
-        "vout": 1,
-        "amount_sats": 5000,
-        "label": "付款找零",
-        "source_note": "来自未确认付款交易 P 的 1 号输出",
-        "confirmations": 0,
-    },
-    "change_min_sats": 1000,
-    "change_only_child_vsize": 110,
-    "funding_utxos": [],
+# 两个先前合并件的再合并请求（其 bundle 内容由 demo 流程动态生成，见 /api/demo）
+EXAMPLE_MERGE_TWO_BUNDLES_TEMPLATE: dict[str, Any] = {
+    "merkle_root": TRUSTED_ROOT,
+    "tx_count": TX_COUNT,
+    "items": ["<bundle-A>", "<bundle-B>"],
 }
 
+# --------------------------------------------------------------------------- #
+# 示例 3：审计员验件（正确清单）
+# --------------------------------------------------------------------------- #
+
+EXAMPLE_VERIFY_OK_TEMPLATE: dict[str, Any] = {
+    "merkle_root": TRUSTED_ROOT,
+    "tx_count": TX_COUNT,
+    "expected_txids": PAYMENT_TXIDS,
+    "bundle": "<merged-bundle>",
+}
+
+# 审计员清单少一笔 / 多一笔
+EXAMPLE_VERIFY_MISSING_TEMPLATE: dict[str, Any] = {
+    "merkle_root": TRUSTED_ROOT,
+    "tx_count": TX_COUNT,
+    "expected_txids": PAYMENT_TXIDS[:-1],
+    "bundle": "<merged-bundle>",
+}
 
 # --------------------------------------------------------------------------- #
-# 示例 3：无解（找零下限太高、补资太小）
+# 示例 4：一份证明被篡改 → 整批拒绝并指出是哪份
 # --------------------------------------------------------------------------- #
 
-FUND_HOPELESS = txid("ex3-funding-small")
+_tampered = proof_item(8, BLOCK)
+_tampered["siblings"][0] = hashlib.sha256(b"tampered-sibling").hexdigest()
 
-EXAMPLE_NO_SOLUTION: dict[str, Any] = {
-    "target_rate_sat_vb": "10",
-    "payment_txid": PAYMENT,
-    "transactions": EXAMPLE_FUNDING_NEEDED["transactions"][:4],
-    "payment_change": {
-        "txid": PAYMENT,
-        "vout": 1,
-        "amount_sats": 2600,
-        "label": "付款找零（已接近下限）",
-        "source_note": "来自未确认付款交易 P 的 1 号输出",
-        "confirmations": 0,
-    },
-    "change_min_sats": 2000,
-    "change_only_child_vsize": 110,
-    "funding_utxos": [
-        {
-            "txid": FUND_HOPELESS,
-            "vout": 0,
-            "amount_sats": 300,
-            "child_vsize": 148,
-            "label": "太小的补资",
-            "source_note": "已确认交易（合成来源）",
-            "confirmations": 9,
-        }
+EXAMPLE_MERGE_TAMPERED: dict[str, Any] = {
+    "merkle_root": TRUSTED_ROOT,
+    "tx_count": TX_COUNT,
+    "items": [
+        proof_item(0, BLOCK),
+        proof_item(3, BLOCK),
+        _tampered,  # item_index = 2
+        proof_item(12, BLOCK),
     ],
 }
 
-BODY_EXAMPLES: dict[str, dict[str, Any]] = {
-    "1_funding_needed": {
-        "summary": "① 默认演示：找零不够 → 加一个补资 UTXO（DAG 含共用祖先）",
-        "description": (
-            "5 笔录入交易（4 笔与付款相关，1 笔无关）。目标 10 sat/vB。"
-            "最吃紧情形是 A1+A2 已确认；F1 补资组合手续费最低。"
-        ),
-        "value": EXAMPLE_FUNDING_NEEDED,
+# 奇数层自配对被违反：位置 12 在叶子层是奇数末项，兄弟必须等于自身
+_bad_self_pair = proof_item(12, BLOCK)
+_bad_self_pair["siblings"][0] = hashlib.sha256(b"must-be-self-not-this").hexdigest()
+
+EXAMPLE_MERGE_BAD_SELF_PAIR: dict[str, Any] = {
+    "merkle_root": TRUSTED_ROOT,
+    "tx_count": TX_COUNT,
+    "items": [_bad_self_pair],
+}
+
+
+MERGE_BODY_EXAMPLES: dict[str, dict[str, Any]] = {
+    "1_merge_once": {
+        "summary": "① 默认：5 份单笔证明一次合并（13 笔的块，含奇数层自配对）",
+        "description": "全部证明核验通过后，输出只带最小旁支的合并件。",
+        "value": EXAMPLE_MERGE_ONCE,
     },
-    "2_change_only_ok": {
-        "summary": "② 只用付款找零即可（最吃紧为初始状态）",
-        "description": "目标 5 sat/vB，找零 5000、下限 1000，最小子交易费 1350 聪。",
-        "value": EXAMPLE_CHANGE_ONLY_OK,
+    "2_merge_batch_a": {
+        "summary": "② 分批合并·第一批（位置 0/5/12，共 3 份）",
+        "description": "与示例 ③ 各自合并后，再用两个 bundle 合并，结果须与示例①完全一致。",
+        "value": EXAMPLE_MERGE_BATCH_A,
     },
-    "3_no_solution": {
-        "summary": "③ 无解：明确给出每个组合的缺口",
-        "description": "找零被下限锁死，小额补资也无法补足费率。",
-        "value": EXAMPLE_NO_SOLUTION,
+    "3_merge_batch_b": {
+        "summary": "③ 分批合并·第二批（位置 3/8，共 2 份）",
+        "description": "先合并本批拿到 bundle，再与示例②的 bundle 一起提交合并。",
+        "value": EXAMPLE_MERGE_BATCH_B,
+    },
+    "4_tampered_proof": {
+        "summary": "④ 篡改示例：第 3 份（item_index=2）兄弟哈希被改 → 整批拒绝",
+        "description": "返回 422，错误信封指出是哪一份、重算根与可信根如何不符。",
+        "value": EXAMPLE_MERGE_TAMPERED,
+    },
+    "5_bad_self_pair": {
+        "summary": "⑤ 违反自配对：奇数层末项的兄弟哈希不等于节点自身",
+        "description": "位置 12 在叶子层是 13 个节点的末项，必须与自身配对。",
+        "value": EXAMPLE_MERGE_BAD_SELF_PAIR,
+    },
+}
+
+
+VERIFY_BODY_EXAMPLES: dict[str, dict[str, Any]] = {
+    "1_verify_ok": {
+        "summary": "① 正确验件：可信根 + 完整 txid 清单 + 合并件",
+        "description": "demo 接口返回的 verify_request 可直接执行。",
+        "value": EXAMPLE_VERIFY_OK_TEMPLATE,
+    },
+    "2_verify_missing_one": {
+        "summary": "② 清单少一笔：txid 集合不一致 → valid=false",
+        "description": "少一笔或多一笔都不通过，返回 missing_txids/extra_txids。",
+        "value": EXAMPLE_VERIFY_MISSING_TEMPLATE,
     },
 }

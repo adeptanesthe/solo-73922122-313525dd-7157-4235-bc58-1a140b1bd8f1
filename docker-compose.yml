@@ -1,10 +1,10 @@
 services:
-  cpfp-quote:
+  merkle-proof-service:
     build:
       context: .
       dockerfile: Dockerfile
-    image: cpfp-offline-quote:1.0.0
-    container_name: cpfp-offline-quote
+    image: offline-merkle-proof:1.0.0
+    container_name: offline-merkle-proof
     ports:
       # 宿主机 8000 -> 容器 8000；如本机端口被占用可改成 "18000:8000"
       - "8000:8000"

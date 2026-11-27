@@ -1,9 +1,22 @@
-"""HTTP 层测试：/docs、示例、报价、错误码。"""
+"""HTTP 层测试：/docs、OpenAPI 示例、合并/验件接口、422 错误信封。"""
+
+from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.synthetic import EXAMPLE_FUNDING_NEEDED
+from app.synthetic import (
+    BLOCK,
+    EXAMPLE_MERGE_BATCH_A,
+    EXAMPLE_MERGE_BATCH_B,
+    EXAMPLE_MERGE_ONCE,
+    EXAMPLE_MERGE_TAMPERED,
+    EXAMPLE_MERGE_BAD_SELF_PAIR,
+    PAYMENT_POSITIONS,
+    PAYMENT_TXIDS,
+    TRUSTED_ROOT,
+    TX_COUNT,
+)
 
 client = TestClient(app)
 
@@ -26,54 +39,163 @@ def test_docs_and_openapi_examples_present():
     assert "swagger" in r.text.lower()
 
     schema = client.get("/openapi.json").json()
-    assert "/api/cpfp/quote" in schema["paths"]
-    post = schema["paths"]["/api/cpfp/quote"]["post"]
-    examples = post["requestBody"]["content"]["application/json"]["examples"]
-    assert {"1_funding_needed", "2_change_only_ok", "3_no_solution"} <= set(examples)
+    assert "/api/merkle/merge" in schema["paths"]
+    assert "/api/merkle/verify" in schema["paths"]
+    examples = schema["paths"]["/api/merkle/merge"]["post"]["requestBody"][
+        "content"
+    ]["application/json"]["examples"]
+    assert {
+        "1_merge_once",
+        "2_merge_batch_a",
+        "3_merge_batch_b",
+        "4_tampered_proof",
+        "5_bad_self_pair",
+    } <= set(examples)
 
 
-def test_quote_demo_example_over_http():
-    r = client.post("/api/cpfp/quote", json=EXAMPLE_FUNDING_NEEDED)
+def test_synthetic_block_endpoint():
+    r = client.get("/api/synthetic-block")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["tx_count"] == TX_COUNT
+    assert body["merkle_root"] == TRUSTED_ROOT
+    assert len(body["txids"]) == TX_COUNT
+
+
+def test_merge_once_over_http():
+    r = client.post("/api/merkle/merge", json=EXAMPLE_MERGE_ONCE)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["feasible"] is True
-    assert body["selected"]["child_fee_sats"] == 5380
-    assert body["selected"]["tightest_state"]["confirmed_count"] == 2
-    # 短别名也可用
-    r2 = client.post("/quote", json=EXAMPLE_FUNDING_NEEDED)
-    assert r2.status_code == 200
-    assert r2.json()["selected"]["child_fee_sats"] == 5380
+    assert body["accepted"] is True
+    assert body["bundle"]["entry_count"] == len(PAYMENT_POSITIONS)
+    assert body["bundle"]["merkle_root"] == TRUSTED_ROOT
+    # 位置升序
+    positions = [e["position"] for e in body["bundle"]["entries"]]
+    assert positions == sorted(positions)
 
 
-def test_demo_endpoint():
+def test_batch_merge_then_recombine_equals_one_shot():
+    once = client.post("/api/merkle/merge", json=EXAMPLE_MERGE_ONCE).json()
+
+    a = client.post("/api/merkle/merge", json=EXAMPLE_MERGE_BATCH_A).json()
+    b = client.post("/api/merkle/merge", json=EXAMPLE_MERGE_BATCH_B).json()
+    recombo_req = {
+        "merkle_root": TRUSTED_ROOT,
+        "tx_count": TX_COUNT,
+        "items": [
+            {"kind": "bundle", **{k: a["bundle"][k] for k in ("merkle_root", "tx_count", "entries")}},
+            {"kind": "bundle", **{k: b["bundle"][k] for k in ("merkle_root", "tx_count", "entries")}},
+        ],
+    }
+    r = client.post("/api/merkle/merge", json=recombo_req)
+    assert r.status_code == 200, r.text
+    recombo = r.json()
+    assert recombo["bundle"] == once["bundle"]
+
+
+def test_verify_ok_over_http():
+    bundle = client.post("/api/merkle/merge", json=EXAMPLE_MERGE_ONCE).json()["bundle"]
+    r = client.post(
+        "/api/merkle/verify",
+        json={
+            "merkle_root": TRUSTED_ROOT,
+            "tx_count": TX_COUNT,
+            "expected_txids": PAYMENT_TXIDS,
+            "bundle": {"kind": "bundle", **bundle},
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["valid"] is True
+    assert body["matched_txids"] == PAYMENT_TXIDS
+    assert body["failure"] is None
+
+
+def test_verify_missing_one_returns_200_invalid():
+    bundle = client.post("/api/merkle/merge", json=EXAMPLE_MERGE_ONCE).json()["bundle"]
+    r = client.post(
+        "/api/merkle/verify",
+        json={
+            "merkle_root": TRUSTED_ROOT,
+            "tx_count": TX_COUNT,
+            "expected_txids": PAYMENT_TXIDS[:-1],
+            "bundle": {"kind": "bundle", **bundle},
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["valid"] is False
+    assert body["failure"]["code"] == "txid_set_mismatch"
+    assert set(body["failure"]["details"]["extra_txids"]) == {PAYMENT_TXIDS[-1]}
+    assert body["failure"]["details"]["missing_txids"] == []
+
+
+def test_tampered_proof_rejected_with_item_index():
+    r = client.post("/api/merkle/merge", json=EXAMPLE_MERGE_TAMPERED)
+    assert r.status_code == 422
+    err = r.json()["error"]
+    assert err["code"] == "root_mismatch"
+    assert err["details"]["item_index"] == 2
+    assert err["details"]["item_kind"] == "proof"
+    assert err["details"]["trusted_root"] == TRUSTED_ROOT
+    assert err["details"]["rebuilt_root"] != TRUSTED_ROOT
+
+
+def test_bad_self_pair_rejected():
+    r = client.post("/api/merkle/merge", json=EXAMPLE_MERGE_BAD_SELF_PAIR)
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "invalid_proof_path"
+
+
+def test_bad_hex_returns_schema_envelope():
+    payload = {
+        "merkle_root": "not-a-hash",
+        "tx_count": TX_COUNT,
+        "items": [],
+    }
+    r = client.post("/api/merkle/merge", json=payload)
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "schema_validation_failed"
+
+
+def test_33_items_rejected_by_schema():
+    items = [
+        {
+            "kind": "proof",
+            "txid": BLOCK["txids"][i % TX_COUNT],
+            "position": i % TX_COUNT,
+            "siblings": [],
+        }
+        for i in range(33)
+    ]
+    r = client.post(
+        "/api/merkle/merge",
+        json={"merkle_root": TRUSTED_ROOT, "tx_count": TX_COUNT, "items": items},
+    )
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "schema_validation_failed"
+
+
+def test_verify_duplicate_expected_txid_422():
+    bundle = client.post("/api/merkle/merge", json=EXAMPLE_MERGE_ONCE).json()["bundle"]
+    r = client.post(
+        "/api/merkle/verify",
+        json={
+            "merkle_root": TRUSTED_ROOT,
+            "tx_count": TX_COUNT,
+            "expected_txids": [PAYMENT_TXIDS[0], PAYMENT_TXIDS[0]],
+            "bundle": {"kind": "bundle", **bundle},
+        },
+    )
+    assert r.status_code == 422
+    assert r.json()["error"]["code"] == "duplicate_expected_txid"
+
+
+def test_demo_endpoint_full_flow():
     r = client.get("/api/demo")
     assert r.status_code == 200
     body = r.json()
-    assert body["result"]["feasible"] is True
-    assert "scenario" in body
-
-
-def test_invalid_cycle_returns_422_structured():
-    bad = dict(EXAMPLE_FUNDING_NEEDED)
-    txs = [dict(t) for t in bad["transactions"]]
-    # 让根祖先反过来依赖高费祖先，制造环
-    txs[0]["depends_on"] = [txs[1]["txid"]]
-    bad["transactions"] = txs
-    r = client.post("/api/cpfp/quote", json=bad)
-    assert r.status_code == 422
-    assert r.json()["error"]["code"] == "dependency_cycle"
-
-
-def test_schema_limit_violation_422():
-    bad = dict(EXAMPLE_FUNDING_NEEDED)
-    bad["funding_utxos"] = bad["funding_utxos"] * 3  # 9 个 > 8
-    r = client.post("/api/cpfp/quote", json=bad)
-    assert r.status_code == 422
-
-
-def test_decimal_target_as_json_number_is_exact_enough():
-    payload = dict(EXAMPLE_FUNDING_NEEDED)
-    payload["target_rate_sat_vb"] = 10.0
-    r = client.post("/api/cpfp/quote", json=payload)
-    assert r.status_code == 200
-    assert r.json()["selected"]["child_fee_sats"] == 5380
+    assert body["batch_and_once_identical"] is True
+    assert body["verify_ok_result"]["valid"] is True
+    assert body["verify_missing_one_result"]["valid"] is False
+    assert body["tampered_batch_rejected"]["error"]["details"]["item_index"] == 2
